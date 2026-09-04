@@ -11,6 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
@@ -30,6 +32,8 @@ public final class JfrTriage {
     private static final String FILE_WRITE = "jdk.FileWrite";
     private static final String SOCKET_READ = "jdk.SocketRead";
     private static final String SOCKET_WRITE = "jdk.SocketWrite";
+    private static final String ANSI_BOLD_CYAN = "\u001B[1;36m";
+    private static final String ANSI_RESET = "\u001B[0m";
 
     private JfrTriage() {}
 
@@ -46,9 +50,12 @@ public final class JfrTriage {
         try (RecordingFile recording = new RecordingFile(file)) {
             while (recording.hasMoreEvents()) {
                 RecordedEvent event = recording.readEvent();
-                if (!matchesThreadFilter(event, threadIncludePattern, threadExcludePattern)) {
+                String eventThreadName = threadName(event);
+                if (!matchesThreadFilter(eventThreadName, threadIncludePattern, threadExcludePattern)) {
+                    if (eventThreadName != null) report.excludedThreadNames.add(eventThreadName);
                     continue;
                 }
+                if (eventThreadName != null) report.includedThreadNames.add(eventThreadName);
                 report.eventCounts.merge(event.getEventType().getName(), 1L, Long::sum);
                 report.first = min(report.first, event.getStartTime());
                 report.last = max(report.last, event.getEndTime());
@@ -126,13 +133,11 @@ public final class JfrTriage {
         }
     }
 
-    private static boolean matchesThreadFilter(RecordedEvent event, Pattern includePattern, Pattern excludePattern) {
+    private static boolean matchesThreadFilter(String threadName, Pattern includePattern, Pattern excludePattern) {
         if (includePattern == null && excludePattern == null) return true;
-        String threadName = threadName(event);
-        if (includePattern != null && (threadName == null || !includePattern.matcher(threadName).find())) {
-            return false;
-        }
-        return excludePattern == null || threadName == null || !excludePattern.matcher(threadName).find();
+        if (threadName == null) threadName = "";
+        if (includePattern != null && !includePattern.matcher(threadName).find()) return false;
+        return excludePattern == null || !excludePattern.matcher(threadName).find();
     }
 
     private static String threadName(RecordedEvent event) {
@@ -140,7 +145,9 @@ public final class JfrTriage {
             if (!event.hasField(field)) continue;
             Object value = event.getValue(field);
             if (value instanceof RecordedThread) {
-                String name = ((RecordedThread) value).getJavaName();
+                RecordedThread thread = (RecordedThread) value;
+                String name = thread.getJavaName();
+                if (name == null || name.isEmpty()) name = thread.getOSName();
                 if (name != null && !name.isEmpty()) return name;
             }
         }
@@ -199,14 +206,23 @@ public final class JfrTriage {
         System.out.println("# Первичный анализ JFR");
         System.out.println();
         System.out.println("Файл: " + report.file.toAbsolutePath());
+        System.out.println("Параметры фильтрации:");
+        System.out.println("  I/O-методы, исключить: " + formatPattern(options.ioExcludePattern));
+        System.out.println("  Потоки, включить:     " + formatPattern(options.threadIncludePattern));
+        System.out.println("  Потоки, исключить:    " + formatPattern(options.threadExcludePattern));
+        System.out.println("  Методы в стеках:      " + formatPattern(options.stackMethodPattern));
+        printThreadNames("Потоки, прошедшие фильтр", report.includedThreadNames);
+        printThreadNames("Потоки, исключённые фильтром", report.excludedThreadNames);
         if (report.first != null && report.last != null) {
             System.out.println("Интервал событий: " + formatDuration(Duration.between(report.first, report.last)));
         }
         System.out.println("CPU-сэмплов с Java-кадрами: " + report.samples);
         System.out.println("Сэмплов без стека или Java-кадра: "
                 + (report.samplesWithoutStack + report.samplesWithoutJavaFrame));
-        printIo("Файловый ввод-вывод", report.fileIo, report.fileIoMethods, options.topMethods, options.topStacks);
-        printIo("Сетевой ввод-вывод", report.socketIo, report.socketIoMethods, options.topMethods, options.topStacks);
+        printIo("Файловый ввод-вывод", report.fileIo, report.fileIoMethods, options.topMethods,
+                options.topStacks, options.stackMethodPattern, options.colorOutput);
+        printIo("Сетевой ввод-вывод", report.socketIo, report.socketIoMethods, options.topMethods,
+                options.topStacks, options.stackMethodPattern, options.colorOutput);
         if (report.samples == 0) {
             System.out.println();
             System.out.println("В записи нет событий ExecutionSample с Java-кадрами.");
@@ -231,9 +247,7 @@ public final class JfrTriage {
                 StackStats stack = stacks.get(s);
                 System.out.printf("%nСтек %d — %d сэмплов (%.1f%% метода)%n", s + 1,
                         stack.samples, percent(stack.samples, method.samples));
-                for (int f = 0; f < stack.frames.size(); f++) {
-                    System.out.printf("  %2d  %s%n", f, stack.frames.get(f));
-                }
+                printFrames(stack.frames, "  ", options.stackMethodPattern);
             }
             long hidden = method.stacks.values().stream().mapToLong(s -> s.samples).sum()
                     - stacks.stream().mapToLong(s -> s.samples).sum();
@@ -242,9 +256,11 @@ public final class JfrTriage {
     }
 
     private static void printIo(String title, Map<String, IoStats> data,
-                                Map<String, IoMethodStats> methods, int top, int topStacks) {
+                                Map<String, IoMethodStats> methods, int top, int topStacks,
+                                Pattern stackMethodPattern, boolean colorOutput) {
         System.out.println();
-        System.out.println("## " + title);
+        String heading = "## " + title;
+        System.out.println(colorOutput ? ANSI_BOLD_CYAN + heading + ANSI_RESET : heading);
         if (data.isEmpty()) {
             System.out.println("Подходящие события не записаны.");
             return;
@@ -287,9 +303,7 @@ public final class JfrTriage {
                     System.out.printf("      %d. %8d оп.  %10s  всего %9.3f мс  макс. %8.3f мс%n",
                             i + 1, stack.operations, formatBytes(stack.bytes),
                             stack.totalNanos / 1_000_000.0, stack.maxNanos / 1_000_000.0);
-                    for (int f = 0; f < stack.frames.size(); f++) {
-                        System.out.printf("        %2d  %s%n", f, stack.frames.get(f));
-                    }
+                    printFrames(stack.frames, "        ", stackMethodPattern);
                 }
                 long hiddenStacks = s.stacks.values().stream().mapToLong(st -> st.totalNanos).sum()
                         - stacks.stream().mapToLong(st -> st.totalNanos).sum();
@@ -301,11 +315,40 @@ public final class JfrTriage {
         }
     }
 
+    private static void printFrames(List<String> frames, String indent, Pattern methodPattern) {
+        int printed = 0;
+        for (String frame : frames) {
+            if (methodPattern != null && !methodPattern.matcher(frameMethod(frame)).find()) continue;
+            System.out.printf("%s%2d  %s%n", indent, printed++, frame);
+        }
+        if (printed == 0) System.out.println(indent + "Нет методов, соответствующих фильтру.");
+    }
+
+    private static String frameMethod(String frame) {
+        int lineNumber = frame.lastIndexOf(':');
+        if (lineNumber >= 0) return frame.substring(0, lineNumber);
+        int frameType = frame.lastIndexOf(" [");
+        return frameType >= 0 ? frame.substring(0, frameType) : frame;
+    }
+
     private static String formatBytes(long bytes) {
         if (bytes < 1024) return bytes + " Б";
         if (bytes < 1024L * 1024) return String.format("%.1f КиБ", bytes / 1024.0);
         if (bytes < 1024L * 1024 * 1024) return String.format("%.1f МиБ", bytes / (1024.0 * 1024));
         return String.format("%.1f ГиБ", bytes / (1024.0 * 1024 * 1024));
+    }
+
+    private static String formatPattern(Pattern pattern) {
+        return pattern == null ? "не задан" : pattern.pattern();
+    }
+
+    private static void printThreadNames(String title, Set<String> threadNames) {
+        System.out.println(title + " (" + threadNames.size() + "):");
+        if (threadNames.isEmpty()) {
+            System.out.println("  нет");
+            return;
+        }
+        for (String threadName : threadNames) System.out.println("  - " + threadName);
     }
 
     private static double percent(long part, long total) { return total == 0 ? 0 : part * 100.0 / total; }
@@ -321,6 +364,8 @@ public final class JfrTriage {
         final Map<String, IoStats> socketIo = new HashMap<>();
         final Map<String, IoMethodStats> fileIoMethods = new HashMap<>();
         final Map<String, IoMethodStats> socketIoMethods = new HashMap<>();
+        final Set<String> includedThreadNames = new TreeSet<>();
+        final Set<String> excludedThreadNames = new TreeSet<>();
         Instant first;
         Instant last;
         long samples;
@@ -379,8 +424,11 @@ public final class JfrTriage {
         final Pattern ioExcludePattern;
         final Pattern threadIncludePattern;
         final Pattern threadExcludePattern;
+        final Pattern stackMethodPattern;
+        final boolean colorOutput;
         Options(Path file, int topMethods, int topStacks, boolean includeNative,
-                Pattern ioExcludePattern, Pattern threadIncludePattern, Pattern threadExcludePattern) {
+                Pattern ioExcludePattern, Pattern threadIncludePattern, Pattern threadExcludePattern,
+                Pattern stackMethodPattern, boolean colorOutput) {
             this.file = file;
             this.topMethods = topMethods;
             this.topStacks = topStacks;
@@ -388,6 +436,8 @@ public final class JfrTriage {
             this.ioExcludePattern = ioExcludePattern;
             this.threadIncludePattern = threadIncludePattern;
             this.threadExcludePattern = threadExcludePattern;
+            this.stackMethodPattern = stackMethodPattern;
+            this.colorOutput = colorOutput;
         }
         static Options parse(String[] args) {
             if (args.length == 0) usage("Не указан JFR-файл");
@@ -399,6 +449,8 @@ public final class JfrTriage {
             String prefixOverride = null;
             String threadIncludeOverride = null;
             String threadExcludeOverride = null;
+            String stackMethodOverride = null;
+            Boolean colorOverride = null;
             for (int i = 1; i < args.length; i++) {
                 switch (args[i]) {
                     case "--top": top = positive(args, ++i, "--top"); break;
@@ -420,12 +472,20 @@ public final class JfrTriage {
                         if (++i >= args.length) usage("Не указано значение для --thread-exclude-regex");
                         threadExcludeOverride = args[i];
                         break;
+                    case "--stack-method-regex":
+                        if (++i >= args.length) usage("Не указано значение для --stack-method-regex");
+                        stackMethodOverride = args[i];
+                        break;
+                    case "--color": colorOverride = true; break;
+                    case "--no-color": colorOverride = false; break;
                     default: usage("Неизвестный параметр: " + args[i]);
                 }
             }
             String configuredPattern = "^(java|javax|jdk|sun)\\.";
             String configuredThreadInclude = null;
             String configuredThreadExclude = null;
+            String configuredStackMethod = null;
+            boolean configuredColor = false;
             if (config != null) {
                 Properties properties = new Properties();
                 try (java.io.Reader reader = Files.newBufferedReader(config)) {
@@ -436,18 +496,30 @@ public final class JfrTriage {
                 configuredPattern = properties.getProperty("io.method.excludePrefixes", configuredPattern);
                 configuredThreadInclude = properties.getProperty("thread.name.includeRegex");
                 configuredThreadExclude = properties.getProperty("thread.name.excludeRegex");
+                configuredStackMethod = properties.getProperty("stack.method.includeRegex");
+                configuredColor = booleanProperty(properties, "output.color", configuredColor);
             }
             if (prefixOverride != null) configuredPattern = prefixOverride;
             if (threadIncludeOverride != null) configuredThreadInclude = threadIncludeOverride;
             if (threadExcludeOverride != null) configuredThreadExclude = threadExcludeOverride;
+            if (stackMethodOverride != null) configuredStackMethod = stackMethodOverride;
+            if (colorOverride != null) configuredColor = colorOverride;
             return new Options(file, top, stacks, nativeSamples, compilePattern(configuredPattern, "io.method.excludePrefixes"),
                     compilePattern(configuredThreadInclude, "thread.name.includeRegex"),
-                    compilePattern(configuredThreadExclude, "thread.name.excludeRegex"));
+                    compilePattern(configuredThreadExclude, "thread.name.excludeRegex"),
+                    compilePattern(configuredStackMethod, "stack.method.includeRegex"), configuredColor);
+        }
+        private static boolean booleanProperty(Properties properties, String name, boolean defaultValue) {
+            String value = properties.getProperty(name);
+            if (value == null || value.trim().isEmpty()) return defaultValue;
+            if ("true".equalsIgnoreCase(value.trim())) return true;
+            if ("false".equalsIgnoreCase(value.trim())) return false;
+            throw new IllegalArgumentException(name + " должен иметь значение true или false");
         }
         private static Pattern compilePattern(String value, String name) {
             if (value == null || value.trim().isEmpty()) return null;
             try {
-                return Pattern.compile(value.trim());
+                return Pattern.compile(value.trim(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
             } catch (PatternSyntaxException e) {
                 throw new IllegalArgumentException("Некорректная регулярка " + name + ": "
                         + e.getDescription() + ", позиция " + e.getIndex(), e);
@@ -469,6 +541,7 @@ public final class JfrTriage {
             System.err.println("Использование: java JfrTriage.java <запись.jfr> [--top N] [--stacks N] [--native]");
             System.err.println("              [--config файл.properties] [--io-exclude-prefixes регулярка]");
             System.err.println("              [--thread-include-regex регулярка] [--thread-exclude-regex регулярка]");
+            System.err.println("              [--stack-method-regex регулярка] [--color | --no-color]");
             System.exit(2);
         }
     }
