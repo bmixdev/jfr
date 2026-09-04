@@ -268,15 +268,16 @@ public final class JfrTriage {
         long operations = data.values().stream().mapToLong(s -> s.operations).sum();
         long bytes = data.values().stream().mapToLong(s -> s.bytes).sum();
         long nanos = data.values().stream().mapToLong(s -> s.totalNanos).sum();
-        System.out.printf("Итого: %d операций, %s, суммарно %.3f мс%n",
-                operations, formatBytes(bytes), nanos / 1_000_000.0);
+        System.out.printf("Итого: %d операций, %s, суммарно %.3f мс, сред. %.3f мс%n",
+                operations, formatBytes(bytes), nanos / 1_000_000.0, averageMillis(nanos, operations));
         System.out.println("Ресурсы по суммарной длительности:");
         data.values().stream()
                 .sorted(Comparator.comparingLong((IoStats s) -> s.totalNanos).reversed())
                 .limit(top)
-                .forEach(s -> System.out.printf("  %-7s %8d оп.  %10s  всего %9.3f мс  макс. %8.3f мс  %s%n",
+                .forEach(s -> System.out.printf(
+                        "  %-7s %8d оп.  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
                         s.operation, s.operations, formatBytes(s.bytes), s.totalNanos / 1_000_000.0,
-                        s.maxNanos / 1_000_000.0, s.resource));
+                        averageMillis(s.totalNanos, s.operations), s.maxNanos / 1_000_000.0, s.resource));
         System.out.println("Вызывающие методы по суммарной длительности:");
         if (methods.isEmpty()) {
             System.out.println("  Для этих событий стеки не записаны.");
@@ -286,9 +287,11 @@ public final class JfrTriage {
                     .limit(top)
                     .collect(Collectors.toList());
             for (IoMethodStats s : topMethods) {
-                System.out.printf("  %8d оп. (чт.:%d зап.:%d)  %10s  всего %9.3f мс  макс. %8.3f мс  %s%n",
+                System.out.printf(
+                        "  %8d оп. (чт.:%d зап.:%d)  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
                         s.operations, s.reads, s.writes, formatBytes(s.bytes),
-                        s.totalNanos / 1_000_000.0, s.maxNanos / 1_000_000.0, s.method);
+                        s.totalNanos / 1_000_000.0, averageMillis(s.totalNanos, s.operations),
+                        s.maxNanos / 1_000_000.0, s.method);
                 List<StackStats> stacks = s.stacks.values().stream()
                         .sorted(Comparator.comparingLong((StackStats st) -> st.totalNanos).reversed())
                         .limit(topStacks)
@@ -300,9 +303,11 @@ public final class JfrTriage {
                 System.out.println("    Топ стеков по суммарной длительности:");
                 for (int i = 0; i < stacks.size(); i++) {
                     StackStats stack = stacks.get(i);
-                    System.out.printf("      %d. %8d оп.  %10s  всего %9.3f мс  макс. %8.3f мс%n",
+                    System.out.printf(
+                            "      %d. %8d оп.  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс%n",
                             i + 1, stack.operations, formatBytes(stack.bytes),
-                            stack.totalNanos / 1_000_000.0, stack.maxNanos / 1_000_000.0);
+                            stack.totalNanos / 1_000_000.0,
+                            averageMillis(stack.totalNanos, stack.operations), stack.maxNanos / 1_000_000.0);
                     printFrames(stack.frames, "        ", stackMethodPattern);
                 }
                 long hiddenStacks = s.stacks.values().stream().mapToLong(st -> st.totalNanos).sum()
@@ -336,6 +341,10 @@ public final class JfrTriage {
         if (bytes < 1024L * 1024) return String.format("%.1f КиБ", bytes / 1024.0);
         if (bytes < 1024L * 1024 * 1024) return String.format("%.1f МиБ", bytes / (1024.0 * 1024));
         return String.format("%.1f ГиБ", bytes / (1024.0 * 1024 * 1024));
+    }
+
+    private static double averageMillis(long totalNanos, long operations) {
+        return operations == 0 ? 0 : totalNanos / 1_000_000.0 / operations;
     }
 
     private static String formatPattern(Pattern pattern) {

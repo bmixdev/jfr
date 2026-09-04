@@ -17,6 +17,7 @@ $required = @(
     'SyntheticWorkload.secondaryLeaf',
     'java.lang.Thread.run',
     '## Файловый ввод-вывод',
+    'сред.',
     'Топ стеков по суммарной длительности:',
     'synthetic-io.bin',
     'SyntheticWorkload.performFileIo',
