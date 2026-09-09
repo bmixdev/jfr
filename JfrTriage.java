@@ -213,16 +213,20 @@ public final class JfrTriage {
         System.out.println("  Методы в стеках:      " + formatPattern(options.stackMethodPattern));
         printThreadNames("Потоки, прошедшие фильтр", report.includedThreadNames);
         printThreadNames("Потоки, исключённые фильтром", report.excludedThreadNames);
+        long wallClockNanos = 0;
         if (report.first != null && report.last != null) {
-            System.out.println("Интервал событий: " + formatDuration(Duration.between(report.first, report.last)));
+            wallClockNanos = Duration.between(report.first, report.last).toNanos();
+            System.out.println("Интервал событий (wall-clock): " + formatDuration(Duration.ofNanos(wallClockNanos)));
         }
+        System.out.println("Примечание: время I/O ниже агрегировано по операциям и потокам; оно может "
+                + "превышать wall-clock-интервал из-за параллельных операций.");
         System.out.println("CPU-сэмплов с Java-кадрами: " + report.samples);
         System.out.println("Сэмплов без стека или Java-кадра: "
                 + (report.samplesWithoutStack + report.samplesWithoutJavaFrame));
         printIo("Файловый ввод-вывод", report.fileIo, report.fileIoMethods, options.topMethods,
-                options.topStacks, options.stackMethodPattern, options.colorOutput);
+                options.topStacks, options.stackMethodPattern, options.colorOutput, wallClockNanos);
         printIo("Сетевой ввод-вывод", report.socketIo, report.socketIoMethods, options.topMethods,
-                options.topStacks, options.stackMethodPattern, options.colorOutput);
+                options.topStacks, options.stackMethodPattern, options.colorOutput, wallClockNanos);
         if (report.samples == 0) {
             System.out.println();
             System.out.println("В записи нет событий ExecutionSample с Java-кадрами.");
@@ -257,7 +261,7 @@ public final class JfrTriage {
 
     private static void printIo(String title, Map<String, IoStats> data,
                                 Map<String, IoMethodStats> methods, int top, int topStacks,
-                                Pattern stackMethodPattern, boolean colorOutput) {
+                                Pattern stackMethodPattern, boolean colorOutput, long wallClockNanos) {
         System.out.println();
         String heading = "## " + title;
         System.out.println(colorOutput ? ANSI_BOLD_CYAN + heading + ANSI_RESET : heading);
@@ -268,17 +272,23 @@ public final class JfrTriage {
         long operations = data.values().stream().mapToLong(s -> s.operations).sum();
         long bytes = data.values().stream().mapToLong(s -> s.bytes).sum();
         long nanos = data.values().stream().mapToLong(s -> s.totalNanos).sum();
-        System.out.printf("Итого: %d операций, %s, суммарно %.3f мс, сред. %.3f мс%n",
+        System.out.printf("Итого: %d операций, %s, агрегатно %.3f мс, сред. %.3f мс%n",
                 operations, formatBytes(bytes), nanos / 1_000_000.0, averageMillis(nanos, operations));
-        System.out.println("Ресурсы по суммарной длительности:");
+        if (wallClockNanos > 0) {
+            System.out.printf("  Агрегатное время / wall-clock интервал: %.1f%% "
+                    + "(это не доля прошедшего времени; >100%% означает перекрытие операций)%n",
+                    percent(nanos, wallClockNanos));
+        }
+        System.out.println("  Для строк ниже 'всего' = агрегат длительностей операций, не wall-clock время.");
+        System.out.println("Ресурсы по агрегатной длительности:");
         data.values().stream()
                 .sorted(Comparator.comparingLong((IoStats s) -> s.totalNanos).reversed())
                 .limit(top)
                 .forEach(s -> System.out.printf(
-                        "  %-7s %8d оп.  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
+                         "  %-7s %8d оп.  %10s  всего(агрегат) %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
                         s.operation, s.operations, formatBytes(s.bytes), s.totalNanos / 1_000_000.0,
                         averageMillis(s.totalNanos, s.operations), s.maxNanos / 1_000_000.0, s.resource));
-        System.out.println("Вызывающие методы по суммарной длительности:");
+        System.out.println("Вызывающие методы по агрегатной длительности:");
         if (methods.isEmpty()) {
             System.out.println("  Для этих событий стеки не записаны.");
         } else {
@@ -288,7 +298,7 @@ public final class JfrTriage {
                     .collect(Collectors.toList());
             for (IoMethodStats s : topMethods) {
                 System.out.printf(
-                        "  %8d оп. (чт.:%d зап.:%d)  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
+                         "  %8d оп. (чт.:%d зап.:%d)  %10s  всего(агрегат) %9.3f мс  сред. %8.3f мс  макс. %8.3f мс  %s%n",
                         s.operations, s.reads, s.writes, formatBytes(s.bytes),
                         s.totalNanos / 1_000_000.0, averageMillis(s.totalNanos, s.operations),
                         s.maxNanos / 1_000_000.0, s.method);
@@ -300,11 +310,11 @@ public final class JfrTriage {
                     System.out.println("    Для этого метода стеки не записаны.");
                     continue;
                 }
-                System.out.println("    Топ стеков по суммарной длительности:");
+                System.out.println("    Топ стеков по агрегатной длительности:");
                 for (int i = 0; i < stacks.size(); i++) {
                     StackStats stack = stacks.get(i);
                     System.out.printf(
-                            "      %d. %8d оп.  %10s  всего %9.3f мс  сред. %8.3f мс  макс. %8.3f мс%n",
+                             "      %d. %8d оп.  %10s  всего(агрегат) %9.3f мс  сред. %8.3f мс  макс. %8.3f мс%n",
                             i + 1, stack.operations, formatBytes(stack.bytes),
                             stack.totalNanos / 1_000_000.0,
                             averageMillis(stack.totalNanos, stack.operations), stack.maxNanos / 1_000_000.0);
